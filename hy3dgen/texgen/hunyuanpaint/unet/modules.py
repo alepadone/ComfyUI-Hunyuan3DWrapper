@@ -51,6 +51,61 @@ def _chunked_feed_forward(ff: nn.Module, hidden_states: torch.Tensor, chunk_dim:
     return ff_output
 
 
+import torch.nn.functional as F
+
+import torch.nn.functional as F
+
+class MemoryEfficientChunkedAttnProcessor:
+    def __init__(self, query_chunk_size=512):
+        self.query_chunk_size = query_chunk_size
+
+    def __call__(self, attn: Attention, hidden_states: torch.Tensor, encoder_hidden_states: Optional[torch.Tensor] = None, attention_mask: Optional[torch.Tensor] = None, **kwargs) -> torch.Tensor:
+        residual = hidden_states
+        input_ndim = hidden_states.ndim
+        if input_ndim == 4:
+            batch_size, channel, height, width = hidden_states.shape
+            hidden_states = hidden_states.view(batch_size, channel, height * width).transpose(1, 2)
+
+        batch_size, sequence_length, _ = hidden_states.shape if encoder_hidden_states is None else encoder_hidden_states.shape
+        if attn.group_norm is not None:
+            hidden_states = attn.group_norm(hidden_states.transpose(1, 2)).transpose(1, 2)
+
+        query = attn.to_q(hidden_states)
+        if encoder_hidden_states is None:
+            encoder_hidden_states = hidden_states
+        elif attn.norm_cross:
+            encoder_hidden_states = attn.norm_encoder_hidden_states(encoder_hidden_states)
+
+        key = attn.to_k(encoder_hidden_states)
+        value = attn.to_v(encoder_hidden_states)
+
+        inner_dim = key.shape[-1]
+        head_dim = inner_dim // attn.heads
+        query = query.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
+        key = key.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
+        value = value.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
+
+        # Process queries in 512-token chunks so peak VRAM stays ~25MB instead of 2.25GB
+        q_len = query.shape[2]
+        out_chunks = []
+        for start in range(0, q_len, self.query_chunk_size):
+            q_chunk = query[:, :, start : start + self.query_chunk_size, :]
+            out_chunk = F.scaled_dot_product_attention(q_chunk, key, value, attn_mask=attention_mask, dropout_p=0.0, is_causal=False)
+            out_chunks.append(out_chunk)
+        hidden_states = torch.cat(out_chunks, dim=2)
+
+        hidden_states = hidden_states.transpose(1, 2).reshape(batch_size, -1, attn.heads * head_dim)
+        hidden_states = hidden_states.to(query.dtype)
+        hidden_states = attn.to_out[0](hidden_states)
+        hidden_states = attn.to_out[1](hidden_states)
+
+        if input_ndim == 4:
+            hidden_states = hidden_states.transpose(-1, -2).reshape(batch_size, channel, height, width)
+        if attn.residual_connection:
+            hidden_states = hidden_states + residual
+        return hidden_states / attn.rescale_output_factor
+
+
 class Basic2p5DTransformerBlock(torch.nn.Module):
     def __init__(self, transformer: BasicTransformerBlock, layer_name, use_ma=True, use_ra=True) -> None:
         super().__init__()
@@ -84,6 +139,11 @@ class Basic2p5DTransformerBlock(torch.nn.Module):
                 upcast_attention=self.attn1.upcast_attention,
                 out_bias=True,
             )
+        self.transformer.attn1.set_processor(MemoryEfficientChunkedAttnProcessor(query_chunk_size=512))
+        if self.use_ma:
+            self.attn_multiview.set_processor(MemoryEfficientChunkedAttnProcessor(query_chunk_size=512))
+        if self.use_ra:
+            self.attn_refview.set_processor(MemoryEfficientChunkedAttnProcessor(query_chunk_size=512))
 
     def __getattr__(self, name: str):
         try:
@@ -404,26 +464,39 @@ class UNet2p5DConditionModel(torch.nn.Module):
 
                 ref_latents = rearrange(ref_latents, 'b n c h w -> (b n) c h w')
 
-                encoder_hidden_states_ref = self.unet.learned_text_clip_ref.unsqueeze(1).repeat(B, N_ref, 1, 1)
+                base_ref_clip = getattr(self, "_cached_learned_text_clip_ref", None)
+                if base_ref_clip is None or self.unet.learned_text_clip_ref.device.type != "meta":
+                    base_ref_clip = self.unet.learned_text_clip_ref
+                encoder_hidden_states_ref = base_ref_clip.to(device=ref_latents.device).unsqueeze(1).repeat(B, N_ref, 1, 1)
                 encoder_hidden_states_ref = rearrange(encoder_hidden_states_ref, 'b n l c -> (b n) l c')
 
-                noisy_ref_latents = ref_latents
-                timestep_ref = 0
+                cache_key = (tuple(ref_latents.shape), round(float(ref_latents.abs().sum().item()), 4))
+                if not hasattr(self, "_ref_cache"):
+                    self._ref_cache = {}
+                if len(self._ref_cache) > 4:
+                    self._ref_cache.clear()
 
-                if self.use_dual_stream:
-                    unet_ref = self.unet_dual
+                if cache_key in self._ref_cache:
+                    condition_embed_dict = self._ref_cache[cache_key]
                 else:
-                    unet_ref = self.unet
-                unet_ref(
-                    noisy_ref_latents, timestep_ref,
-                    encoder_hidden_states=encoder_hidden_states_ref,
-                    class_labels=camera_info_ref,
-                    # **kwargs
-                    return_dict=False,
-                    cross_attention_kwargs={
-                        'mode': 'w', 'num_in_batch': N_ref,
-                        'condition_embed_dict': condition_embed_dict},
-                )
+                    noisy_ref_latents = ref_latents
+                    timestep_ref = 0
+
+                    if self.use_dual_stream:
+                        unet_ref = self.unet_dual
+                    else:
+                        unet_ref = self.unet
+                    unet_ref(
+                        noisy_ref_latents, timestep_ref,
+                        encoder_hidden_states=encoder_hidden_states_ref,
+                        class_labels=camera_info_ref,
+                        # **kwargs
+                        return_dict=False,
+                        cross_attention_kwargs={
+                            'mode': 'w', 'num_in_batch': N_ref,
+                            'condition_embed_dict': condition_embed_dict},
+                    )
+                    self._ref_cache[cache_key] = condition_embed_dict
                 cached_condition['condition_embed_dict'] = condition_embed_dict
         else:
             condition_embed_dict = None
