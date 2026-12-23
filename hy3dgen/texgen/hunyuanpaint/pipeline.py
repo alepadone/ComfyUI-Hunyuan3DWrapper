@@ -89,19 +89,23 @@ class HunyuanPaintPipeline(StableDiffusionPipeline):
         )
         self.vae_scale_factor = 2 ** (len(self.vae.config.block_out_channels) - 1)
         self.image_processor = VaeImageProcessor(vae_scale_factor=self.vae_scale_factor)
+        self.vae.enable_slicing()
+
 
     @torch.no_grad()
     def encode_images(self, images):
-        B = images.shape[0]
-        images = rearrange(images, 'b n c h w -> (b n) c h w')
-
+        B, N = images.shape[0], images.shape[1]
         dtype = next(self.vae.parameters()).dtype
-        images = (images - 0.5) * 2.0
-        posterior = self.vae.encode(images.to(dtype)).latent_dist
-        latents = posterior.sample() * self.vae.config.scaling_factor
+        device = self._execution_device
+        latents_list = []
+        for b in range(B):
+            for n in range(N):
+                img = (images[b, n : n + 1].to(device=device, dtype=dtype) - 0.5) * 2.0
+                posterior = self.vae.encode(img).latent_dist
+                latents_list.append(posterior.sample() * self.vae.config.scaling_factor)
+        latents = torch.cat(latents_list, dim=0)
+        return rearrange(latents, '(b n) c h w -> b n c h w', b=B)
 
-        latents = rearrange(latents, '(b n) c h w -> b n c h w', b=B)
-        return latents
 
     @torch.no_grad()
     def __call__(
@@ -205,7 +209,10 @@ class HunyuanPaintPipeline(StableDiffusionPipeline):
                 cached_condition['camera_info_ref'] = torch.cat(
                     (cached_condition['camera_info_ref'], cached_condition['camera_info_ref']))
 
-        prompt_embeds = self.unet.learned_text_clip_gen.repeat(num_images_per_prompt, 1, 1)
+        base_embeds = getattr(self, "_cached_learned_text_clip_gen", None)
+        if base_embeds is None or self.unet.learned_text_clip_gen.device.type != "meta":
+            base_embeds = self.unet.learned_text_clip_gen
+        prompt_embeds = base_embeds.to(device=self._execution_device).repeat(num_images_per_prompt, 1, 1)
         negative_prompt_embeds = torch.zeros_like(prompt_embeds)
 
         latents: torch.Tensor = self.denoise(
@@ -544,20 +551,35 @@ class HunyuanPaintPipeline(StableDiffusionPipeline):
 
                 # predict the noise residual
 
-                noise_pred = self.unet(
-                    latent_model_input,
-                    t,
-                    encoder_hidden_states=prompt_embeds,
-                    timestep_cond=timestep_cond,
-                    cross_attention_kwargs=self.cross_attention_kwargs,
-                    added_cond_kwargs=added_cond_kwargs,
-                    return_dict=False, **kwargs
-                )[0]
                 latents = rearrange(latents, 'b n c h w -> (b n) c h w')
                 # perform guidance
                 if self.do_classifier_free_guidance:
-                    noise_pred_uncond, noise_pred_text = noise_pred.chunk(2)
+                    # Run uncond and cond separately to halve peak VRAM (4GB-6GB friendly)
+                    uncond_kwargs = {k: (v[:1] if isinstance(v, torch.Tensor) and v.shape[0] == 2 else v) for k, v in kwargs.items()}
+                    cond_kwargs = {k: (v[1:2] if isinstance(v, torch.Tensor) and v.shape[0] == 2 else v) for k, v in kwargs.items()}
+                    noise_pred_uncond = self.unet(
+                        latent_model_input[:1], t, encoder_hidden_states=prompt_embeds[:1],
+                        timestep_cond=timestep_cond[:1] if timestep_cond is not None else None,
+                        cross_attention_kwargs=self.cross_attention_kwargs, added_cond_kwargs=added_cond_kwargs,
+                        return_dict=False, **uncond_kwargs
+                    )[0]
+                    noise_pred_text = self.unet(
+                        latent_model_input[1:2], t, encoder_hidden_states=prompt_embeds[1:2],
+                        timestep_cond=timestep_cond[1:2] if timestep_cond is not None else None,
+                        cross_attention_kwargs=self.cross_attention_kwargs, added_cond_kwargs=added_cond_kwargs,
+                        return_dict=False, **cond_kwargs
+                    )[0]
                     noise_pred = noise_pred_uncond + self.guidance_scale * (noise_pred_text - noise_pred_uncond)
+                else:
+                    noise_pred = self.unet(
+                        latent_model_input,
+                        t,
+                        encoder_hidden_states=prompt_embeds,
+                        timestep_cond=timestep_cond,
+                        cross_attention_kwargs=self.cross_attention_kwargs,
+                        added_cond_kwargs=added_cond_kwargs,
+                        return_dict=False, **kwargs
+                    )[0]
 
                 if self.do_classifier_free_guidance and self.guidance_rescale > 0.0:
                     # Based on 3.4. in https://arxiv.org/pdf/2305.08891.pdf
