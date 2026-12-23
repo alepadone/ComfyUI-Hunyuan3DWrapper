@@ -366,7 +366,8 @@ class DownloadAndLoadHy3DPaintModel:
                 "model": (["hunyuan3d-paint-v2-0", "hunyuan3d-paint-v2-0-turbo"],),
             },
             "optional": {
-                "compile_args": ("HY3DCOMPILEARGS", {"tooltip": "torch.compile settings, when connected to the model loader, torch.compile of the selected models is attempted. Requires Triton and torch 2.5.0 is recommended"}),
+                "compile_args": ("HY3DCOMPILEARGS", {"tooltip": "torch.compile settings"}),
+                "vram_mode": (["auto", "4gb_sequential", "6gb_model_offload"], {"default": "auto"}),
             }
         }
 
@@ -375,7 +376,7 @@ class DownloadAndLoadHy3DPaintModel:
     FUNCTION = "loadmodel"
     CATEGORY = "Hunyuan3DWrapper"
 
-    def loadmodel(self, model, compile_args=None):
+    def loadmodel(self, model, compile_args=None, vram_mode="auto"):
         device = mm.get_torch_device()
         offload_device = mm.unet_offload_device()
 
@@ -422,9 +423,9 @@ class DownloadAndLoadHy3DPaintModel:
         for name, param in unet.named_parameters():
             set_module_tensor_to_device(unet, name, device=offload_device, dtype=torch_dtype, value=unet_sd[name])
 
-        vae = AutoencoderKL.from_pretrained(model_path, subfolder="vae", device=device, torch_dtype=torch_dtype)
-        clip = CLIPTextModel.from_pretrained(model_path, subfolder="text_encoder", torch_dtype=torch_dtype)
-        tokenizer = CLIPTokenizer.from_pretrained(model_path, subfolder="tokenizer")
+        vae = AutoencoderKL.from_pretrained(model_path, subfolder="vae", torch_dtype=torch_dtype)
+        clip = None
+        tokenizer = None
         scheduler = EulerAncestralDiscreteScheduler.from_pretrained(model_path, subfolder="scheduler")
         feature_extractor = CLIPImageProcessor.from_pretrained(model_path, subfolder="feature_extractor")
 
@@ -445,7 +446,13 @@ class DownloadAndLoadHy3DPaintModel:
             if compile_args["compile_vae"]:
                 pipeline.vae = torch.compile(pipeline.vae)
         else:
-            pipeline.enable_model_cpu_offload()
+            pipeline._cached_learned_text_clip_gen = unet.learned_text_clip_gen.detach().cpu().clone()
+            unet._cached_learned_text_clip_ref = unet.learned_text_clip_ref.detach().cpu().clone()
+            total_vram_gb = torch.cuda.get_device_properties(device).total_memory / (1024 ** 3) if torch.cuda.is_available() else 0
+            if vram_mode == "4gb_sequential" or (vram_mode == "auto" and total_vram_gb <= 5.5):
+                pipeline.enable_sequential_cpu_offload()
+            else:
+                pipeline.enable_model_cpu_offload()
         return (pipeline,)
 
 #region Texture
@@ -828,7 +835,7 @@ class Hy3DSampleMultiView:
         mm.unload_all_models()
         mm.soft_empty_cache()
         torch.manual_seed(seed)
-        generator=torch.Generator(device=pipeline.device).manual_seed(seed)
+        generator = torch.Generator(device=device).manual_seed(seed)
 
         input_image = ref_image.permute(0, 3, 1, 2).unsqueeze(0).to(device)
 
@@ -1048,8 +1055,8 @@ class Hy3DApplyTexture:
             },
         }
 
-    RETURN_TYPES = ("TRIMESH", ) 
-    RETURN_NAMES = ("trimesh", )
+    RETURN_TYPES = ("TRIMESH", "FILE_3D_GLB",)
+    RETURN_NAMES = ("trimesh", "model_3d",)
     FUNCTION = "apply"
     CATEGORY = "Hunyuan3DWrapper"
 
@@ -1057,8 +1064,12 @@ class Hy3DApplyTexture:
         self.render = renderer
         self.render.set_texture(texture.squeeze(0))
         textured_mesh = self.render.save_mesh()
-        
-        return (textured_mesh,)
+        temp_dir = folder_paths.get_temp_directory()
+        os.makedirs(temp_dir, exist_ok=True)
+        temp_path = os.path.join(temp_dir, "hy3d_textured_preview.glb")
+        textured_mesh.export(temp_path, file_type="glb")
+        from comfy_api.latest import Types
+        return (textured_mesh, Types.File3D(temp_path))
 
 #region Mesh
 
