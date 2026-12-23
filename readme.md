@@ -68,6 +68,8 @@ An example workflow (`workflow_penguin_native3d.json`) is included in the reposi
 2. Removing background halos cleanly with **BiRefNet + `GrowMask` (`-3`)** onto a pure white background for crisp side-view texturing.
 3. Rendering control maps, generating multi-view textures with **`(Down)Load Hy3D PaintModel`**, baking UVs, and exporting directly via ComfyUI's native **`Save 3D Model`** node.
 
+<img width="1375" height="593" alt="image" src="https://github.com/user-attachments/assets/38ce81ae-98e5-4af1-a78a-36782dc7c769" />
+
 ## Credits & Acknowledgments
 
 * **[Tencent Hunyuan3D-2](https://github.com):** Original Hunyuan3D-2 architecture, weights, and multi-view paint pipeline.
