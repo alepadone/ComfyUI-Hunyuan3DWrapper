@@ -3,6 +3,8 @@
 
 # ComfyUI Hunyuan3D Wrapper (Zero-C++ & Low-VRAM Edition)
 
+December 23 2026
+
 A **zero-C++**, low-VRAM fork of [kijai/ComfyUI-Hunyuan3DWrapper](https://github.com) featuring a pure-PyTorch barycentric rasterizer and memory-efficient chunked attention—enabling high-resolution Hunyuan3D-2 multi-view texturing on **4GB–6GB GPUs** (including Pascal/GTX 10-series cards) with **no Visual Studio, CUDA toolkit, or wheel compilation required**.
 
 ## Why This Fork Exists
